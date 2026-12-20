@@ -190,6 +190,90 @@ class RoamingWithdrawal(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proxy.roaming_hosts, {mac.lower(): "Mac16,7"})
 
 
+class SubtypesSurviveRelearn(unittest.IsolatedAsyncioTestCase):
+    """A base record that drops out and comes back keeps its subtypes.
+
+    The subtype browser reports nothing when the base record returns (to it
+    the subtype never went away), so the proxy has to remember it.
+    """
+
+    BASE_TYPE = "_ipp._tcp.local."
+    SUB_TYPE = "_universal._sub._ipp._tcp.local."
+    NAME = "HP LaserJet CP1025nw._ipp._tcp.local."
+
+    def setUp(self):
+        import enum
+        import types
+        from unittest import mock
+
+        class Change(enum.Enum):
+            Added = 1
+            Removed = 2
+            Updated = 3
+
+        class FakeInfo:
+            def __init__(self, type_, name):
+                self.port, self.weight, self.priority = 631, 0, 0
+                self.text, self.properties = b"", {}
+                self.server = "HomePrinter.local."
+
+            async def async_request(self, *args, **kwargs):
+                return True
+
+            def parsed_addresses(self, *args):
+                return [PRINTER]
+
+        fake_zc = types.ModuleType("zeroconf")
+        fake_zc.DNSQuestionType = types.SimpleNamespace(QM="QM")
+        fake_zc.IPVersion = types.SimpleNamespace(V4Only="V4Only")
+        fake_zc.ServiceStateChange = Change
+        fake_async = types.ModuleType("zeroconf.asyncio")
+        fake_async.AsyncServiceInfo = FakeInfo
+        patcher = mock.patch.dict(sys.modules, {"zeroconf": fake_zc, "zeroconf.asyncio": fake_async})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.Change = Change
+
+        self.proxy = p.Proxy([VLAN10], [VLAN20], ["_ipp._tcp,_universal"], [], OWN, [], [], [])
+        self.proxy.learner = types.SimpleNamespace(zeroconf=None)
+        self.published = set()
+
+        async def fake_sync(entry, withdraw_all=False):
+            labels = set() if withdraw_all else {p.BASE, *entry.subtypes}
+            self.published = {lbl for lbl in labels}
+        self.proxy._sync = fake_sync
+
+    async def event(self, browsed_type, change):
+        await self.proxy._handle(browsed_type, self.NAME, change)
+
+    async def test_subtype_is_republished_after_base_returns(self):
+        await self.event(self.BASE_TYPE, self.Change.Added)
+        await self.event(self.SUB_TYPE, self.Change.Added)
+        self.assertEqual(self.published, {p.BASE, "_universal"})
+
+        await self.event(self.BASE_TYPE, self.Change.Removed)
+        self.assertEqual(self.published, set())
+
+        await self.event(self.BASE_TYPE, self.Change.Added)
+        self.assertEqual(self.published, {p.BASE, "_universal"})
+
+    async def test_subtype_seen_before_base_is_kept(self):
+        await self.event(self.SUB_TYPE, self.Change.Added)
+        await self.event(self.BASE_TYPE, self.Change.Added)
+        self.assertEqual(self.published, {p.BASE, "_universal"})
+
+    async def test_removed_subtype_is_not_brought_back(self):
+        await self.event(self.BASE_TYPE, self.Change.Added)
+        await self.event(self.SUB_TYPE, self.Change.Added)
+        await self.event(self.SUB_TYPE, self.Change.Removed)
+        self.assertEqual(self.published, {p.BASE})
+
+        await self.event(self.BASE_TYPE, self.Change.Removed)
+        await self.event(self.BASE_TYPE, self.Change.Added)
+        self.assertEqual(self.published, {p.BASE})
+        self.assertNotIn(self.NAME.lower(), self.proxy.subtype_members)
+
+
 @unittest.skipIf(zeroconf is None, "python-zeroconf not installed")
 class UnicastAnswers(unittest.TestCase):
     def setUp(self):

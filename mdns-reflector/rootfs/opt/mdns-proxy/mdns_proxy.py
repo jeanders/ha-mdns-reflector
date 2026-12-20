@@ -424,6 +424,12 @@ class Proxy:
         self.publishers: dict[tuple[str, str], object] = {}
         self.responders: list = []
         self.learned: dict[str, Entry] = {}
+        # instance key -> subtype labels the source currently advertises it
+        # under. Kept apart from `learned`: when the base record drops out and
+        # comes back, the subtype browser reports nothing new (to it the
+        # subtype never went away), so an entry rebuilt from scratch would be
+        # republished without its subtypes.
+        self.subtype_members: dict[str, set[str]] = {}
         # (target name, label, instance key) -> (ServiceInfo, fingerprint)
         self.published: dict[tuple[str, str, str], tuple[object, tuple]] = {}
         self.skipped: dict[str, str] = {}
@@ -540,6 +546,15 @@ class Proxy:
         label, base = split_type(browsed_type)
         key = name.lower()
 
+        if label != BASE:
+            members = self.subtype_members.setdefault(key, set())
+            if removed:
+                members.discard(label)
+                if not members:
+                    del self.subtype_members[key]
+            else:
+                members.add(label)
+
         if removed:
             entry = self.learned.get(key)
             if entry is None:
@@ -595,8 +610,7 @@ class Proxy:
         entry.text = info.text or b""
         entry.server = info.server or ""
         entry.targets = targets
-        if label != BASE:
-            entry.subtypes.add(label)
+        entry.subtypes = set(self.subtype_members.get(key, ()))
         is_new = key not in self.learned
         self.learned[key] = entry
         if is_new:
