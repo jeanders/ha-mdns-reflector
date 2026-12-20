@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0 - 2026-12-20
+
+### Added
+
+- Proxy mode: `proxy_hold_services`. When a device withdraws one of these
+  services but still accepts connections on its port, the copy stays published
+  and is re-checked every five minutes, until the device announces it again or
+  the port stops answering. Defaults to the printing services, for printers
+  that drop their AirPrint record while still taking jobs.
+
 ## 1.2.2 - 2026-12-20
 
 ### Fixed
