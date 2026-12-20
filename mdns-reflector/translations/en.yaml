@@ -85,3 +85,10 @@ configuration:
       Proxy mode only. Devices whose model starts with one of these are never
       proxied. Laptops and phones move between VLANs and rename themselves
       when they find a copy of their own records. Empty = proxy everything.
+  proxy_hold_services:
+    name: Keep these while the device still answers
+    description: >-
+      Proxy mode only. When a device withdraws one of these services but
+      still accepts connections on its port, keep it published until the port
+      stops answering. Some printers drop their AirPrint record while still
+      taking jobs. Empty = never hold.

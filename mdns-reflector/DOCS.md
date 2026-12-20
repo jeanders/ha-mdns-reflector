@@ -96,6 +96,14 @@ How it behaves:
   is being proxied, every service type seen on the source VLANs split into
   proxied and not proxied, and the devices skipped as roaming. Use the "not
   proxied" line to decide whether anything belongs in `proxy_services`.
+- **It keeps printers that withdraw themselves but still take jobs.** Some
+  printers (an HP LaserJet CP1025nw, for one) withdraw their AirPrint record
+  and never announce it again until restarted, while still printing. For the
+  types in `proxy_hold_services` (printing, by default) the proxy tries a TCP
+  connection to the service's port before withdrawing. If it connects, the
+  copy stays published, the log says "Holding", and it is re-checked every
+  five minutes until the printer announces itself again or stops answering.
+  Empty the list to withdraw immediately, as before.
 - **Removals are slow to reach Wi-Fi clients.** When a device disappears the
   proxy withdraws it with a multicast goodbye, which such networks drop.
   Clients forget it when their cached record expires.

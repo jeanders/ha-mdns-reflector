@@ -274,6 +274,99 @@ class SubtypesSurviveRelearn(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.NAME.lower(), self.proxy.subtype_members)
 
 
+class HoldWhileReachable(SubtypesSurviveRelearn):
+    """A printer that withdraws its record but still takes jobs stays published."""
+
+    def setUp(self):
+        super().setUp()
+        self.proxy = p.Proxy([VLAN10], [VLAN20], ["_ipp._tcp,_universal"], [], OWN, [], [], [],
+                             hold_services=["_ipp._tcp"], hold_check=3600)
+        self.proxy.learner = __import__("types").SimpleNamespace(zeroconf=None)
+        self.reachable = True
+
+        async def fake_reachable(entry, timeout=2.0):
+            return self.reachable
+        self.proxy._reachable = fake_reachable
+        self.proxy._sync = self._fake_sync
+
+    async def _fake_sync(self, entry, withdraw_all=False):
+        self.published = set() if withdraw_all else {p.BASE, *entry.subtypes}
+
+    def tearDown(self):
+        for task in self.proxy.hold_tasks.values():
+            task.cancel()
+
+    async def withdraw_like_the_hp(self):
+        # The HP sends the subtype goodbye a moment before the base one.
+        await self.event(self.BASE_TYPE, self.Change.Added)
+        await self.event(self.SUB_TYPE, self.Change.Added)
+        await self.event(self.SUB_TYPE, self.Change.Removed)
+        await self.event(self.BASE_TYPE, self.Change.Removed)
+
+    async def test_held_while_port_answers(self):
+        await self.withdraw_like_the_hp()
+        self.assertEqual(self.published, {p.BASE, "_universal"})
+        key = self.NAME.lower()
+        self.assertIsNotNone(self.proxy.learned[key].held_since)
+        self.assertFalse(await self.proxy._release_held(key))
+        self.assertEqual(self.published, {p.BASE, "_universal"})
+
+    async def test_withdrawn_once_port_stops_answering(self):
+        await self.withdraw_like_the_hp()
+        self.reachable = False
+        self.assertTrue(await self.proxy._release_held(self.NAME.lower()))
+        self.assertEqual(self.published, set())
+        self.assertNotIn(self.NAME.lower(), self.proxy.learned)
+
+    async def test_not_held_when_port_closed(self):
+        self.reachable = False
+        await self.withdraw_like_the_hp()
+        self.assertEqual(self.published, set())
+        self.assertNotIn(self.NAME.lower(), self.proxy.learned)
+
+    async def test_hold_ends_when_device_announces_again(self):
+        await self.withdraw_like_the_hp()
+        await self.event(self.BASE_TYPE, self.Change.Added)
+        await self.event(self.SUB_TYPE, self.Change.Added)
+        key = self.NAME.lower()
+        self.assertIsNone(self.proxy.learned[key].held_since)
+        self.assertTrue(await self.proxy._release_held(key))
+        self.assertEqual(self.published, {p.BASE, "_universal"})
+
+    async def test_subtype_really_dropped_is_withdrawn_at_recheck(self):
+        await self.event(self.BASE_TYPE, self.Change.Added)
+        await self.event(self.SUB_TYPE, self.Change.Added)
+        await self.event(self.SUB_TYPE, self.Change.Removed)
+        self.assertEqual(self.published, {p.BASE, "_universal"})
+        self.assertTrue(await self.proxy._release_held(self.NAME.lower()))
+        self.assertEqual(self.published, {p.BASE})
+
+    async def test_types_not_listed_are_not_held(self):
+        self.proxy.hold_bases = set()
+        await self.withdraw_like_the_hp()
+        self.assertEqual(self.published, set())
+
+    # Reuse the parent's fakes, not its tests: they cover the no-hold case.
+    test_subtype_is_republished_after_base_returns = None
+    test_subtype_seen_before_base_is_kept = None
+    test_removed_subtype_is_not_brought_back = None
+
+
+class ReachableProbe(unittest.IsolatedAsyncioTestCase):
+    async def test_open_port_is_reachable_and_closed_is_not(self):
+        import asyncio
+        server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        proxy = p.Proxy([VLAN10], [VLAN20], [], [], OWN, [], [], [])
+        entry = p.Entry(base_type="_ipp._tcp.local.", name="x", addresses=["127.0.0.1"], port=port)
+        self.assertTrue(await proxy._reachable(entry))
+        server.close()
+        await server.wait_closed()
+        self.assertFalse(await proxy._reachable(entry, timeout=1))
+        udp = p.Entry(base_type="_hap._udp.local.", name="y", addresses=["127.0.0.1"], port=port)
+        self.assertFalse(await proxy._reachable(udp))
+
+
 @unittest.skipIf(zeroconf is None, "python-zeroconf not installed")
 class UnicastAnswers(unittest.TestCase):
     def setUp(self):

@@ -1,7 +1,7 @@
 ---
 # https://developers.home-assistant.io/docs/add-ons/configuration#add-on-config
 name: mDNS Reflector
-version: "1.2.2"
+version: "1.3.0"
 slug: mdns_reflector
 description: >-
   Reflect or proxy mDNS/Bonjour between VLAN interfaces, so AirPrint,
@@ -132,6 +132,15 @@ options:
     - iPhone
     - iPad
     - iPod
+  # When a device withdraws one of these services but still accepts
+  # connections on its port, keep the copy published and re-check every five
+  # minutes; withdraw it once the port stops answering. Some printers drop
+  # their AirPrint record while still taking jobs. Empty list = never hold.
+  proxy_hold_services:
+    - _ipp._tcp
+    - _ipps._tcp
+    - _printer._tcp
+    - _pdl-datastream._tcp
 
 schema:
   mode: list(reflector|proxy)
@@ -163,4 +172,6 @@ schema:
   proxy_subtypes:
     - str
   proxy_skip_models:
+    - str
+  proxy_hold_services:
     - str

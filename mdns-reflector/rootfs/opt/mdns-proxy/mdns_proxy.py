@@ -51,6 +51,10 @@ SERVICE_TYPES = "_services._dns-sd._udp.local."
 # RAOP uses "am", companion-link uses "rpMd".
 MODEL_KEYS = ("model", "am", "rpmd")
 
+# Used when proxy_hold_services is missing from the options. Printers are the
+# devices seen withdrawing their records while still accepting jobs.
+DEFAULT_HOLD_SERVICES = ["_ipp._tcp", "_ipps._tcp", "_printer._tcp", "_pdl-datastream._tcp"]
+
 
 # --------------------------------------------------------------------------- #
 # Pure logic                                                                  #
@@ -401,6 +405,9 @@ class Entry:
     server: str = ""
     subtypes: set[str] = field(default_factory=set)
     targets: list[Iface] = field(default_factory=list)
+    # Set while the source has withdrawn the record but the device still
+    # answers on its port, so the copy is kept published.
+    held_since: float | None = None
 
     def fingerprint(self) -> tuple:
         return (tuple(self.addresses), self.port, self.text, self.server)
@@ -408,7 +415,8 @@ class Entry:
 
 class Proxy:
     def __init__(self, sources, targets, services, subtypes, own_ips,
-                 exclude_sources, exclude_names, skip_models):
+                 exclude_sources, exclude_names, skip_models,
+                 hold_services=(), hold_check: float = 300.0):
         self.sources: list[Iface] = sources
         self.targets: list[Iface] = targets
         self.specs: list[str] = list(services)
@@ -418,6 +426,11 @@ class Proxy:
         self.exclude_sources: set[str] = set(exclude_sources)
         self.exclude_names: list[str] = list(exclude_names)
         self.skip_models: list[str] = list(skip_models)
+        # Base types whose copies outlive a withdrawal from the source while
+        # the device still accepts connections on the service's port.
+        self.hold_bases = {parse_service_spec(s)[0].lower() for s in hold_services}
+        self.hold_check = hold_check
+        self.hold_tasks: dict[str, asyncio.Task] = {}
 
         self.learner = None
         self.browser = None
@@ -480,6 +493,8 @@ class Proxy:
         log.info("Stopping; withdrawing %d published records", len(self.published))
         if self.browser is not None:
             await self.browser.async_cancel()
+        for task in self.hold_tasks.values():
+            task.cancel()
         for transport in self.responders:
             transport.close()
         for key in list(self.published):
@@ -509,6 +524,10 @@ class Proxy:
         while True:
             names = sorted({e.name for e in self.learned.values() if e.targets})
             log.info("Proxying %d service(s): %s", len(names), "; ".join(names) or "none")
+            held = sorted(e.name for e in self.learned.values() if e.held_since is not None)
+            if held:
+                log.info("Holding (withdrawn by the device, but it still answers): %s",
+                         "; ".join(held))
             proxied = sorted(t for t in self.seen_types if t in self.proxied_bases)
             other = sorted(t for t in self.seen_types if t not in self.proxied_bases)
             log.info("Service types on source VLANs - proxied: %s", " ".join(proxied) or "none")
@@ -558,6 +577,21 @@ class Proxy:
         if removed:
             entry = self.learned.get(key)
             if entry is None:
+                return
+            if entry.held_since is not None:
+                return  # already held as a whole; released by _watch_held
+            if await self._should_hold(entry):
+                if label == BASE:
+                    entry.held_since = time.monotonic()
+                    log.info("Holding %s: withdrawn by the device, but %s:%s still answers",
+                             name, entry.addresses[0], entry.port)
+                else:
+                    # A subtype goodbye usually comes a moment before the base
+                    # record's; keep it until _watch_held sees what follows.
+                    log.info("Holding %s (subtype %s): withdrawn by the device, "
+                             "but %s:%s still answers",
+                             name, label, entry.addresses[0], entry.port)
+                self._start_watch(key)
                 return
             if label == BASE:
                 log.info("Gone from source: %s", name)
@@ -611,11 +645,77 @@ class Proxy:
         entry.server = info.server or ""
         entry.targets = targets
         entry.subtypes = set(self.subtype_members.get(key, ()))
+        if entry.held_since is not None:
+            log.info("Back from source: %s", name)
+            entry.held_since = None
         is_new = key not in self.learned
         self.learned[key] = entry
         if is_new:
             log.info("Learned %s -> %s:%s", name, ",".join(entry.addresses), entry.port)
         await self._sync(entry)
+
+    # -- holding records the device withdrew but still serves --------------- #
+
+    async def _should_hold(self, entry: Entry) -> bool:
+        if entry.base_type.lower() not in self.hold_bases or not entry.targets:
+            return False
+        return await self._reachable(entry)
+
+    async def _reachable(self, entry: Entry, timeout: float = 2.0) -> bool:
+        """True if the device accepts a TCP connection on the service's port."""
+        if not entry.port or not entry.addresses or not entry.base_type.endswith("._tcp.local."):
+            return False
+        for addr in entry.addresses:
+            try:
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_connection(addr, entry.port), timeout)
+            except (OSError, asyncio.TimeoutError):
+                continue
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+            return True
+        return False
+
+    def _start_watch(self, key: str) -> None:
+        task = self.hold_tasks.get(key)
+        if task is None or task.done():
+            self.hold_tasks[key] = asyncio.create_task(self._watch_held(key))
+
+    async def _watch_held(self, key: str) -> None:
+        """Re-check a held record until the source has it again or the device stops answering."""
+        try:
+            while True:
+                await asyncio.sleep(self.hold_check)
+                if await self._release_held(key):
+                    return
+        finally:
+            self.hold_tasks.pop(key, None)
+
+    async def _release_held(self, key: str) -> bool:
+        """One re-check of a held record. Returns True once nothing is held any more."""
+        entry = self.learned.get(key)
+        if entry is None:
+            return True
+        members = self.subtype_members.get(key, set())
+        held_subtypes = entry.subtypes - members
+        if entry.held_since is None and not held_subtypes:
+            return True
+        if entry.held_since is None:
+            # The base record is still (or again) on the source, so a missing
+            # subtype was really dropped by the device.
+            entry.subtypes = set(members)
+            await self._sync(entry)
+            return True
+        if await self._reachable(entry):
+            return False
+        log.info("Gone from source: %s (held %d min, no longer answers on %s)",
+                 entry.name, (time.monotonic() - entry.held_since) // 60, entry.port)
+        await self._sync(entry, withdraw_all=True)
+        del self.learned[key]
+        return True
 
     async def _mark_roaming(self, device: str, server: str | None, model: str) -> None:
         server = (server or "").lower()
@@ -715,6 +815,7 @@ async def amain(options: dict) -> None:
         exclude_sources=options.get("exclude_sources") or [],
         exclude_names=options.get("exclude_names") or [],
         skip_models=options.get("proxy_skip_models") or [],
+        hold_services=options.get("proxy_hold_services", DEFAULT_HOLD_SERVICES) or [],
     )
     await proxy.start()
 
