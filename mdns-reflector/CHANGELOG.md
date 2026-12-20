@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.2 - 2026-12-20
+
+### Fixed
+
+- A service whose base record dropped out and came back was republished
+  without its subtypes, so an AirPrint printer lost `_universal` and
+  disappeared from iPhones and iPads while Macs still saw it. The subtype
+  browser reports nothing when the base record returns, so subtypes are now
+  remembered per instance, apart from the learned record.
+
 ## 1.2.1 - 2026-09-28
 
 ### Fixed
